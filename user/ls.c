@@ -35,7 +35,7 @@ ls(char *path)
     return;
   }
 
-  if(fstat(fd, &st) < 0){
+  if(fstat(fd, &st) < 0){   //  st.type, st.ino ...
     fprintf(2, "ls: cannot stat %s\n", path);
     close(fd);
     return;
