@@ -5,7 +5,8 @@
 #include "riscv.h"
 #include "defs.h"
 #include "fs.h"
-
+#include "spinlock.h"
+#include "proc.h"
 /*
  * the kernel's page table.
  */
@@ -18,6 +19,8 @@ extern char trampoline[]; // trampoline.S
 /*
  * create a direct-map page table for the kernel.
  */
+// original version of kvminit
+/*
 void
 kvminit()
 {
@@ -46,6 +49,150 @@ kvminit()
   // the highest virtual address in the kernel.
   kvmmap(TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
 }
+*/
+
+pagetable_t 
+copy_pagetable(pagetable_t pagetable,int level)
+{
+  pagetable_t kpagetable=(pagetable_t) kalloc();
+  // memset(kpagetable,0,PGSIZE);	
+   memmove(kpagetable,pagetable,PGSIZE);
+   if(level==2) 
+   {
+       return kpagetable;
+   }
+  // there are 2^9 = 512 PTEs in a page table.
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+    if((pte & PTE_V) && (pte & (PTE_R|PTE_W|PTE_X)) == 0){
+      // this PTE points to a lower-level page table.
+      uint64 child = PTE2PA(pte);
+      uint64 child_pagetable=(uint64)copy_pagetable((pagetable_t)child,level+1);  
+      kpagetable[i]=PA2PTE(child_pagetable) | PTE_V;
+    }
+
+   
+  }
+  return kpagetable;
+}
+
+
+// reference solution to create a process's kernel pagetable
+pagetable_t kvmcreate()
+{
+    pagetable_t k=(pagetable_t) kalloc();
+    if(k==0) return 0;
+    memset(k,0,PGSIZE);	
+    for(int i=1;i<512;i++)
+    {
+      k[i]=kernel_pagetable[i];
+    }
+
+    if(kvmmap_new(UART0, UART0, PGSIZE, PTE_R | PTE_W,k)<0)
+    { 
+	  free_kpagetable(k);  
+          return 0;
+    }
+    if(kvmmap_new(VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W,k)<0)
+    {
+	 free_kpagetable(k);  
+ 
+	 return 0;
+    }
+    
+    if(kvmmap_new(PLIC, PLIC, 0x400000, PTE_R | PTE_W,k)<0) 
+    {
+            free_kpagetable(k);  
+ 	    return 0;
+    }
+    return k;
+}
+// reference solution to free a porcess's kernel page table
+void free_kpagetable(pagetable_t kpagetable)
+{
+    pagetable_t level1 =(pagetable_t)PTE2PA(kpagetable[0]);
+    for(int i = 0; i < 512; i++){
+      pte_t pte = level1[i];
+      if((pte & PTE_V)){
+        // this PTE points to a lower-level page table.
+        uint64 level2 = PTE2PA(pte);
+        kfree((void*)level2);
+	level1[i]=0;
+       }
+     }
+     kfree((void*)level1);
+     kfree((void*)kpagetable);
+
+}
+
+void
+free_kernel_pagetable(pagetable_t pagetable,int level)
+{
+    	
+  if(level==2)
+  {
+    kfree((void*)pagetable);
+    return ;
+  }
+  // there are 2^9 = 512 PTEs in a page table.
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+    if((pte & PTE_V) && (pte & (PTE_R|PTE_W|PTE_X)) == 0){
+      // this PTE points to a lower-level page table.
+      uint64 child = PTE2PA(pte);
+      free_kernel_pagetable((pagetable_t)child,level+1);  
+      pagetable[i]=0;
+    }
+  }
+  kfree((void*)pagetable);
+}
+
+
+
+// modified version of kvminit
+pagetable_t
+kvminit()
+{	
+
+ if(kernel_pagetable)
+ {
+    // create a copy of kernel pagetable
+     return copy_pagetable(kernel_pagetable,0);// point to the copy kernel pagetable
+ }
+ else
+ { 
+	
+  	kernel_pagetable = (pagetable_t) kalloc();
+ 	memset(kernel_pagetable, 0, PGSIZE);
+
+  	// uart registers
+  	kvmmap(UART0, UART0, PGSIZE, PTE_R | PTE_W);
+
+  	// virtio mmio disk interface
+  	kvmmap(VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W);
+
+  	// CLINT
+   	kvmmap(CLINT, CLINT, 0x10000, PTE_R | PTE_W);
+
+  	// PLIC
+ 	 kvmmap(PLIC, PLIC, 0x400000, PTE_R | PTE_W);
+
+  	// map kernel text executable and read-only.
+  	kvmmap(KERNBASE, KERNBASE, (uint64)etext-KERNBASE, PTE_R | PTE_X);
+
+  	// map kernel data and the physical RAM we'll make use of.
+  	kvmmap((uint64)etext, (uint64)etext, PHYSTOP-(uint64)etext, PTE_R | PTE_W);
+
+ 	 // map the trampoline for trap entry/exit to
+  	// the highest virtual address in the kernel.
+ 	 kvmmap(TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+	 return kernel_pagetable;
+ }
+ 
+}
+
+
+
 
 // Switch h/w page table register to the kernel's page table,
 // and enable paging.
@@ -121,6 +268,15 @@ kvmmap(uint64 va, uint64 pa, uint64 sz, int perm)
     panic("kvmmap");
 }
 
+
+int
+kvmmap_new(uint64 va, uint64 pa, uint64 sz, int perm,pagetable_t pagetable)
+{
+  if(mappages(pagetable, va, sz, pa, perm) != 0) return -1;
+  return 0;
+}
+
+
 // translate a kernel virtual address to
 // a physical address. only needed for
 // addresses on the stack.
@@ -157,7 +313,10 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
     if((pte = walk(pagetable, a, 1)) == 0)
       return -1;
     if(*pte & PTE_V)
+    {
+      printf("pt:%p,va:%p,pa:%p\n",pagetable,va,pa);	    
       panic("remap");
+    }
     *pte = PA2PTE(pa) | perm | PTE_V;
     if(a == last)
       break;
@@ -379,6 +538,8 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 int
 copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 {
+  return copyin_new(pagetable,dst,srcva,len);	
+  /* 	
   uint64 n, va0, pa0;
 
   while(len > 0){
@@ -395,7 +556,7 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
     dst += n;
     srcva = va0 + PGSIZE;
   }
-  return 0;
+  return 0;*/
 }
 
 // Copy a null-terminated string from user to kernel.
@@ -405,6 +566,8 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 int
 copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 {
+  return copyinstr_new(pagetable, dst,  srcva, max);	
+  /*	
   uint64 n, va0, pa0;
   int got_null = 0;
 
@@ -438,5 +601,108 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
     return 0;
   } else {
     return -1;
+  }*/
+}
+
+int
+kvmmapuser(pagetable_t uvm, pagetable_t kvm, uint64 start,uint64 sz)
+{
+  if(sz>=PLIC)
+  {  
+    return -1;	
+  }
+  pte_t *pte;
+  uint64 pa, i;
+  uint flags;
+  start = PGROUNDUP(start);
+  for(i = start; i < sz; i += PGSIZE){
+    if(i+PGSIZE>PLIC) break;	  
+    if((pte = walk(uvm, i, 0)) == 0)
+      panic("kvmmapuser: pte should exist");
+    if((*pte & PTE_V) == 0)
+      panic("kvmmapuser: page not present");
+    pa = PTE2PA(*pte);
+    flags = PTE_FLAGS(*pte);
+    // printf("kvm:%p,va:%p,pa:%p\n",kvm,i,pa);   	 
+    // if flag's PTE_U is set,kernel mode can not accsess it
+    // so flag's PTE_U need to be set to 0
+    if(mappages(kvm, i, PGSIZE, (uint64)pa, flags &(~PTE_U)) != 0){
+        //printf("%p\n",i);
+        goto err;
+    }
+  }
+  
+  return 0;
+
+ err:
+   uvmunmap(kvm, 0, i / PGSIZE, 0);
+  // kvmunmap(uvm,kvm,0,i/PGSIZE);
+  return -1;
+}
+
+void
+kvmunmap(pagetable_t uvm,pagetable_t kvm, uint64 va, uint64 npages)
+{
+  uint64 a;
+  pte_t *pte_u,*pte_k;
+
+  if((va % PGSIZE) != 0)
+    panic("uvmunmap: not aligned");
+
+  for(a = va; a < va + npages*PGSIZE; a += PGSIZE){
+    if((pte_u = walk(uvm, a, 0)) == 0)
+      panic("kvmunmap: walk");
+    if(*pte_u & PTE_U)continue;
+    if((pte_k = walk(kvm, a, 0)) == 0)
+      panic("kvmunmap: walk");
+    if((*pte_k & PTE_V) == 0)
+      panic("kvmunmap: not mapped");
+    if(PTE_FLAGS(*pte_k) == PTE_V)
+      panic("kvmunmap: not a leaf");
+    *pte_k = 0;
   }
 }
+
+
+
+
+int vmprintHelper(pagetable_t pagetable,int level)
+{
+  
+  if(level==0) printf("page table %p\n",pagetable);
+ 
+  char prev[512]="..";
+  for(int i=0,j=strlen(prev);i<level;i++) 
+  {
+      prev[j++]=' ';
+      prev[j++]='.';
+      prev[j++]='.';
+  }
+  // there are 2^9 = 512 PTEs in a page table.
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+    if((pte & PTE_V) && (pte & (PTE_R|PTE_W|PTE_X)) == 0){
+      // this PTE points to a lower-level page table.
+      uint64 child = PTE2PA(pte);
+      printf("%s%d: pte %p pa %p\n",prev,i,pte,child);
+      vmprintHelper((pagetable_t)child,level+1);
+     // pagetable[i] = 0;
+    } else if(pte & PTE_V){
+      // leaf node
+      printf("%s%d: pte %p pa %p\n",prev,i,pte,PTE2PA(pte));
+    }
+   // if(i==0) printf("2:%p,%p,%p\n",pagetable[i]&PTE_R,pagetable[i]&PTE_W,pagetable[i]&PTE_X);
+
+  }
+  // kfree((void*)pagetable);
+  return 0;
+}
+
+
+int vmprint(pagetable_t pagetable)
+{
+    return vmprintHelper(pagetable,0);
+}
+
+
+
